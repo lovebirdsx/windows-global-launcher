@@ -101,6 +101,10 @@ namespace CommandLauncher
         public HotkeySettingsWindow()
         {
             InitializeComponent();
+
+            // 有保存记录时恢复上次尺寸/位置（无记录保持 InitializeComponent 里的 CenterScreen）
+            WindowPlacementStore.TryRestoreInitial(this, WindowPlacementStore.HotkeySettingsKey);
+
             _recordingTimer.Tick += (s, e) =>
             {
                 EndRecording();
@@ -115,6 +119,8 @@ namespace CommandLauncher
 
             Loaded += (s, e) =>
             {
+                // 用真实 DPI 修正构造期的位置估计，确保窗口至少完整可见
+                WindowPlacementStore.ClampToVisibleWorkArea(this);
                 if (!IsActive)
                     ActivateWindow();
             };
@@ -1094,6 +1100,11 @@ namespace CommandLauncher
             _closing = true;
             EndRecording();
             base.OnClosing(e);
+
+            // 几何必须在窗口销毁前保存：OnClosed 时 WPF 已清空窗口源，RestoreBounds 返回空，
+            // 最大化/最小化场景会静默丢失（普通态用 Left/Top 不受影响，但不应分两套时机）
+            if (!e.Cancel)
+                WindowPlacementStore.Save(this, WindowPlacementStore.HotkeySettingsKey);
         }
 
         protected override void OnClosed(EventArgs e)

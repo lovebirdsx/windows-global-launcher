@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Text.Json;
 using CommandLauncher;
 using Xunit;
@@ -186,6 +187,143 @@ namespace WindowsGlobalLauncher.Tests
             Assert.False(reloaded.KeyMappingProfiles[1].Enabled);
             Assert.Empty(reloaded.KeyMappingProfiles[1].Processes);
             Assert.Empty(reloaded.KeyMappingProfiles[2].Mappings);
+        }
+
+        [Fact]
+        public void TryParseConfig_ValidJsonWithCommentsAndTrailingCommas_FillsDefaults()
+        {
+            // 注释与尾逗号沿用 LoadConfig 的解析选项；缺失段按现有规则补默认值
+            const string json = """
+            {
+              // 最大显示条目数
+              "MaxDisplayItems": 8,
+              "HotKey": "Ctrl+Alt+Q",
+              "Commands": [
+                { "Name": "记事本", "Shell": "notepad.exe" },
+              ],
+            }
+            """;
+
+            Assert.True(AppConfig.TryParseConfig(json, out var config, out var error));
+            Assert.Null(error);
+            Assert.Equal(8, config.MaxDisplayItems);
+            Assert.Equal("Ctrl+Alt+Q", config.HotKey);
+            Assert.Single(config.Commands);
+            Assert.Equal("记事本", config.Commands[0].Name);
+            // WindowActions 缺失 → 补默认绑定（含后续新增的「默认不绑定」动作）
+            Assert.Equal(AppConfig.DefaultWindowActions().Count, config.WindowActions.Count);
+            Assert.Contains(config.WindowActions, a => a.Action == "Screenshot" && a.HotKey == "F4");
+            Assert.Contains(config.WindowActions, a => a.Action == "OpenHotkeySettings");
+            // KeyMappingProfiles 缺失 → 空表
+            Assert.NotNull(config.KeyMappingProfiles);
+            Assert.Empty(config.KeyMappingProfiles);
+        }
+
+        [Fact]
+        public void TryParseConfig_InvalidJson_ReturnsFalseWithError()
+        {
+            // 语法错误：返回 false + 异常，绝不抛出（SetConfigFile 依赖它决定是否落盘路径）
+            var ok = AppConfig.TryParseConfig("{ \"HotKey\": ", out _, out var error);
+
+            Assert.False(ok);
+            Assert.NotNull(error);
+        }
+
+        [Fact]
+        public void TryParseConfig_NullLiteral_ReturnsFalseWithError()
+        {
+            var ok = AppConfig.TryParseConfig("null", out _, out var error);
+
+            Assert.False(ok);
+            Assert.NotNull(error);
+        }
+
+        [Fact]
+        public void TryParseConfig_JsonArray_ReturnsFalseWithError()
+        {
+            var ok = AppConfig.TryParseConfig("[]", out _, out var error);
+
+            Assert.False(ok);
+            Assert.NotNull(error);
+        }
+
+        [Fact]
+        public void TryParseConfig_EmptyOrWhitespaceHotKey_FallsBackToDefaultHotKey()
+        {
+            Assert.True(AppConfig.TryParseConfig("""{ "HotKey": "" }""", out var empty, out _));
+            Assert.Equal(AppConfig.DefaultHotKey, empty.HotKey);
+
+            Assert.True(AppConfig.TryParseConfig("""{ "HotKey": "   " }""", out var whitespace, out _));
+            Assert.Equal(AppConfig.DefaultHotKey, whitespace.HotKey);
+
+            // 字段缺失时同样使用默认热键
+            Assert.True(AppConfig.TryParseConfig("{}", out var missing, out _));
+            Assert.Equal(AppConfig.DefaultHotKey, missing.HotKey);
+        }
+
+        [Fact]
+        public void TryParseConfig_NullWindowActions_FallsBackToDefaults()
+        {
+            Assert.True(AppConfig.TryParseConfig("""{ "WindowActions": null }""", out var config, out _));
+
+            Assert.Equal(AppConfig.DefaultWindowActions().Count, config.WindowActions.Count);
+        }
+
+        [Fact]
+        public void TryParseConfig_PartialWindowActions_KeepsUserBindingAndAppendsMissing()
+        {
+            // 已有绑定不被覆盖，缺失动作按默认值追加
+            Assert.True(AppConfig.TryParseConfig(
+                """{ "WindowActions": [ { "Action": "Screenshot", "HotKey": "Ctrl+F4" } ] }""",
+                out var config, out _));
+
+            var screenshot = config.WindowActions.Single(a => a.Action == "Screenshot");
+            Assert.Equal("Ctrl+F4", screenshot.HotKey);
+            Assert.Contains(config.WindowActions, a => a.Action == "PinClipboard" && a.HotKey == "F7");
+            Assert.Contains(config.WindowActions, a => a.Action == "ShowContextMenu" && a.HotKey == "Ctrl+Alt+Enter");
+            Assert.Contains(config.WindowActions, a => a.Action == "EyeCareNormal" && a.HotKey == "");
+        }
+
+        [Fact]
+        public void TryParseConfig_NullCommandsAndKeyMappingProfiles_AreNormalized()
+        {
+            const string json = """
+            {
+              "Commands": null,
+              "KeyMappingProfiles": [
+                null,
+                { "Name": "星际争霸", "Processes": null, "Mappings": null }
+              ]
+            }
+            """;
+
+            Assert.True(AppConfig.TryParseConfig(json, out var config, out _));
+
+            Assert.Empty(config.Commands);
+            // null 方案被剔除，子列表补为空表
+            Assert.Single(config.KeyMappingProfiles);
+            Assert.Equal("星际争霸", config.KeyMappingProfiles[0].Name);
+            Assert.NotNull(config.KeyMappingProfiles[0].Processes);
+            Assert.Empty(config.KeyMappingProfiles[0].Processes);
+            Assert.NotNull(config.KeyMappingProfiles[0].Mappings);
+            Assert.Empty(config.KeyMappingProfiles[0].Mappings);
+        }
+
+        [Fact]
+        public void TryParseConfig_ComposeConfigJsonOutput_IsAccepted()
+        {
+            // SaveConfig 写出的文件必须能被同一套解析逻辑读回
+            var json = AppConfig.ComposeConfigJson(new Config
+            {
+                HotKey = "Ctrl+Shift+I",
+                Commands = [new() { Name = "记事本", Shell = "notepad.exe" }],
+                WindowActions = AppConfig.DefaultWindowActions(),
+            });
+
+            Assert.True(AppConfig.TryParseConfig(json, out var config, out var error));
+            Assert.Null(error);
+            Assert.Single(config.Commands);
+            Assert.Equal("Ctrl+Shift+I", config.HotKey);
         }
     }
 }

@@ -1777,47 +1777,68 @@ namespace CommandLauncher
         {
             var dlg = new Microsoft.Win32.SaveFileDialog
             {
+                Title = "保存图片贴图",
                 Filter = "PNG 图像|*.png",
                 DefaultExt = ".png",
                 FileName = $"Pin_{DateTime.Now:yyyyMMdd_HHmmss}.png",
+                InitialDirectory = SaveDirectoryMemory.ResolveInitialDirectory(Environment.SpecialFolder.MyPictures),
+                RestoreDirectory = true,
             };
             if (dlg.ShowDialog() != true)
                 return;
 
+            // 记忆目录放到 try/catch 之外，避免记忆失败被误报成「贴图保存失败」
+            var saved = false;
             try
             {
                 var encoder = new PngBitmapEncoder();
                 encoder.Frames.Add(BitmapFrame.Create(_source!));
-                using var fs = new FileStream(dlg.FileName, FileMode.Create, FileAccess.Write);
-                encoder.Save(fs);
+                using (var fs = new FileStream(dlg.FileName, FileMode.Create, FileAccess.Write))
+                {
+                    encoder.Save(fs);
+                }
+                // 置位放在 FileStream 释放之后：刷盘失败会走 catch，不应更新保存目录记忆
+                saved = true;
                 Logger.LogInfo($"贴图已保存：{dlg.FileName}");
             }
             catch (Exception ex)
             {
                 Logger.LogError("贴图保存失败", ex);
             }
+
+            if (saved)
+                SaveDirectoryMemory.Remember(dlg.FileName);
         }
 
         private void SaveTextToFile()
         {
             var dlg = new Microsoft.Win32.SaveFileDialog
             {
+                Title = "保存文本贴图",
                 Filter = "文本文件|*.txt",
                 DefaultExt = ".txt",
                 FileName = $"Pin_{DateTime.Now:yyyyMMdd_HHmmss}.txt",
+                InitialDirectory = SaveDirectoryMemory.ResolveInitialDirectory(Environment.SpecialFolder.MyDocuments),
+                RestoreDirectory = true,
             };
             if (dlg.ShowDialog() != true)
                 return;
 
+            // 记忆目录放到 try/catch 之外，避免记忆失败被误报成「贴图文本保存失败」
+            var saved = false;
             try
             {
                 File.WriteAllText(dlg.FileName, _text); // 默认 UTF-8 无 BOM
+                saved = true;
                 Logger.LogInfo($"贴图文本已保存：{dlg.FileName}");
             }
             catch (Exception ex)
             {
                 Logger.LogError("贴图文本保存失败", ex);
             }
+
+            if (saved)
+                SaveDirectoryMemory.Remember(dlg.FileName);
         }
     }
 }

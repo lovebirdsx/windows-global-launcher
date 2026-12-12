@@ -49,10 +49,13 @@ dotnet test --filter "FullyQualifiedName~CommandNameWithHotKeyConverter"  # 运�
 - 数据目录：`%USERPROFILE%\.windows-global-launcher\`（`App.BaseDir`）。
 - 配置路径有一层间接：`ConfigPath.txt` 若存在则其内容指向真正的配置文件，否则用默认 `WindowsCommandLauncher.json`。
 - `AppConfig` 用 `FileSystemWatcher` 监听配置文件，变更后重新加载并触发 `ConfigUpdated` 事件（热键会据此重新注册）。订阅该事件做 UI 操作时**务必 `Dispatcher.Invoke` 切回 UI 线程**。
+- `AppState.json` 改为**同目录临时文件 + 原子替换**（`AtomicFile.TryWriteAllText`：写 `AppState.json.tmp` → `Flush(true)` → `File.Move(overwrite:true)`），写盘失败只记 ERROR 不抛；加载前 best-effort 清理残留 `.tmp`。新增 `LastSaveDirectory`（截图/贴图 PNG/TXT 三个保存对话框共享）与 `WindowPlacements`（快捷键设置/OCR 结果/更新提示窗的 DIP 几何）。仍无并发保护，写入必须收敛在 UI 线程。
 
 **`AppConfig.SaveConfig` 走手写 JSON 字符串拼接**（为了带注释），不是 `JsonSerializer` 输出。现在拼装逻辑抽在纯静态的 `ComposeConfigJson(Config)` 里（配套单测 `AppConfigTests`），**所有字符串值都经 `JsonSerializer.Serialize` 转义**（`UnsafeRelaxedJsonEscaping` 保留中文可读）——旧版直接拼插会在 Shell 含 `C:\Program Files\...` 或引号时写出非法 JSON，下次加载解析失败导致配置丢失。修改 `Config`/`ConfigCommand` 结构时必须同步更新这段拼接逻辑，否则保存的文件会与模型不一致。`SaveConfig` 是 **public bool**：写盘前先用 LoadConfig 同款选项自检反序列化，拼出非法 JSON 就放弃保存（宁可不存也不能让配置在下次加载时被判损坏）；写盘前置 1 秒 watcher 回声抑制窗口（`_suppressWatcherReloadUntil`，比写盘后再更新 `_lastWriteTime` 更可靠）；**不在 SaveConfig 里触发 `ConfigUpdated`**（LoadConfig 负责，双触发会双重重注册）。UI 修改一律走 `SaveAndReload()`（保存成功才重载）。`LoadConfig` 解析失败**不再覆写用户文件**（旧行为会 `CreateDefaultConfig` 覆盖、丢光配置），只记 ERROR 并在内存里退回默认值继续运行；`Commands` 为 null、`HotKey` 为空也在此处兜底（分别为空表与 `DefaultHotKey`）。
 
 **内置命令**：`config` / `setconfig` / `logs` / `update` / `autostart` / `exit` / `help` / `hotkeys` 与护眼模式命令（`护眼：xxx`，来自 `EyeCareManager.Modes`）在 `MainWindow.RefreshCommandList` 中动态注入命令列表，由 `ExecuteAppCommand` 特殊处理，而非走 `Process.Start`。其中 `autostart` 切换开机自启（调 `ToggleAutoStart`，与托盘菜单「开机自动启动」共用）；`help` 打开帮助文档（GitHub README，URL 常量 `MainWindow.HelpPageUrl`，调 `OpenHelpDocument`，与托盘菜单「打开帮助文档」共用）；`hotkeys` 打开快捷键设置窗口（`HotkeySettingsWindow.ShowFor`，与托盘菜单「快捷键设置」共用；分支内必须 `Dispatcher.BeginInvoke` 延迟显示——`ExecuteCommand` 是先执行再 `HideWindow`，同步 Show 会造成前台交接抖动）。
+
+**`setconfig` 先验证、后落盘**：选择配置文件后先用 `AppConfig.TryParseConfig`（与 `LoadConfig` 共用同一套反序列化 + 字段兜底）解析；解析失败只弹提示并记 WARN，**不写 `ConfigPath.txt`**，原配置路径保持不变。校验成功后才写 `ConfigPath`、应用已解析对象并重启 watcher，避免选中损坏 JSON 后下次启动配置整体回退默认。
 
 **子进程降权（普通用户权限启动）**：见 `MediumIntegrityProcess.cs`。launcher 自身以管理员运行，直接 `Process.Start` 出的子进程会继承管理员令牌。`MainWindow.ExecuteCommandImpl` 默认借用桌面 Shell（explorer.exe）令牌、通过 `MediumIntegrityProcess.Start`（`GetShellWindow` → 复制令牌 → `CreateProcessWithTokenW`）以中等完整性级别启动命令，等同用户桌面双击。`ConfigCommand`/`Command` 的 `RunAsAdmin` 字段（默认 `false`）控制：为 `true` 时走原 `Process.Start` 路径保留管理员权限。降权失败时抛异常 → 上层 `catch` 弹窗报错且不启动（不回退到管理员）。降权路径等价于 `UseShellExecute=false` 的直接 `CreateProcess`，不支持 URL/文档关联启动，也不做 stderr 重定向/退出码监听。新增/修改 `RunAsAdmin` 字段时记得同步 `AppConfig.SaveConfig` 的手写 JSON 拼接（布尔值要输出小写 `true`/`false`）。
 
@@ -76,6 +79,7 @@ dotnet test --filter "FullyQualifiedName~CommandNameWithHotKeyConverter"  # 运�
 涉及文件：`HotkeySettingsWindow.cs`（窗口）、`KeyboardHook.cs`（录制模式）、`AltTabHook.cs`（抑制开关）、`SwitcherWindow.cs`（录制门面）、`HotKeyParser.cs`（Format/Normalize）、`AppConfig.cs`（写回链路）。入口：命令面板内置命令 `hotkeys`（描述含「快捷键设置」以便中文搜索命中——`FuzzyMatcher` 会匹配 Name/Description/Shell）+ 托盘菜单「快捷键设置」。
 
 - **窗口骨架照搬 `UpdateWindow`**（无系统标题栏 + `WindowChrome` + 自绘拖动标题栏 + 深色配色与按钮/复选框/滚动条样式副本，项目惯例各窗口自带样式、不提取公共类），单例 `_current` + `ShowFor()`。刻意**不设 Topmost**（会长时间停留、用户可能切出去对照），激活显式走 `WindowEnumerator.Activate` 兜底（可能由全局钩子动作触发，键盘输入未进本进程队列）。
+- **窗口几何跨重启恢复**：`WindowPlacementStore` 在构造函数恢复 DIP 几何（有记录才切 `WindowStartupLocation.Manual`，避免 CenterScreen 覆盖），`Loaded` 后用真实 DPI 把窗口钳制到可见工作区，`OnClosing` 保存（`OnClosed` 时 WPF 已清空窗口源、`RestoreBounds` 返回空，最大化/最小化场景会静默丢失）；最大化保存 `RestoreBounds`，最小化不持久化最大化状态；恢复最大化的窗口在 `Loaded` 时先按 `RestoreBounds` 钳制还原矩形再重新最大化，避免拔屏后取消最大化回到屏外。
 - **三类热键分区展示**：命令面板唤出热键（1 行，不可清除）／窗口动作（遍历 `WindowActions.AllActions`，带启用勾选）／命令热键（遍历 `Config.Commands`）。行只持**槽位描述符**（`Slot` record：Launcher / WindowAction(name) / Command(index)，值相等即可跨重建找回），**不持有 `ConfigCommand`/`ConfigWindowAction` 对象引用**——`LoadConfig` 每次重载都替换配置对象，持旧引用会把编辑写进废弃对象被静默丢弃；配置变化后统一 `RebuildRows()`（重建前记录并恢复 `ScrollViewer.VerticalOffset`，录制中的行按槽位重新解析、录制本身不中断）。
 - **即时生效链路**：改内存配置 → `AppConfig.SaveAndReload()`（失败则回滚内存改动并提示，保存失败不重载）→ ConfigUpdated → MainWindow 重注册启动器热键 / SwitcherWindow 重装绑定 → 窗口 `RebuildRows()`。窗口自己也订阅 `ConfigUpdated`（命名方法；**OnClosed 必须退订**，短命窗口被静态事件持有会泄漏）用于外部编辑时刷新，自己触发的保存用 `_suppressSelfRefresh` 跳过自我刷新。
 - **录制走低级钩子而非 WPF 键盘事件**：F4/F7/Alt+Q/Win+Q 等会被本程序自己的 `KeyboardHook` 吞掉或系统吃掉，WPF 根本收不到。`KeyboardHook.BeginKeyRecording(Action<int,bool,bool,bool,bool>)` 进入录制模式：在 `LLKHF_INJECTED` 透传之后、**动作绑定匹配之前**插入分支，一切非注入按键（**含 keyup**，避免前台收到不配对的松键）一律吞掉；修饰键状态**不能依赖 `GetAsyncKeyState`**（钩子回调先于按键进入系统队列，极端时序读到旧值，`AltTabHook` 有同款注释——进入录制时快照播种，之后由钩子按左右变体计数自行跟踪）；自动重复用「按下集合」抑制（vk 已在集合中则忽略）。`RefreshInstallState` 把录制态计入 needHook（录制前若钩子没装则自动装上）。**退出录制绝不能在钩子回调栈上同步执行**（`EndKeyRecording` 会触发钩子卸载/重装，属重入风险），订阅方回调必须 `Dispatcher.BeginInvoke` 转发后再处理；`KeyboardHook` 内部回调异常兜底同样用 `Dispatcher.BeginInvoke` 延迟结束。
@@ -104,6 +108,8 @@ dotnet test --filter "FullyQualifiedName~CommandNameWithHotKeyConverter"  # 运�
 ## 截图与贴图实现要点
 
 涉及文件：`ScreenshotManager.cs`（编排 + `SnipAction`/`SnipResult` 契约）、`ScreenCapture.cs`（抓屏）、`WindowRectSnapshot.cs`（窗口吸附）、`ScreenshotOverlayWindow.cs`（全屏遮罩交互）、`AnnotationController.cs`（标注层）、`PinWindow.cs`（贴图浮窗）、`PinStore.cs`（贴图持久化/恢复）、`PinSelectOverlayWindow.cs`（框选遮罩）、`ScreenshotGeometry.cs`（纯几何/格式化，配套单测 `ScreenshotGeometryTests`、`PinStoreTests`）。
+
+- **保存对话框共享最近目录**：截图保存 PNG（`ScreenshotManager.SaveImageToFile`）、贴图保存 PNG/TXT（`PinWindow.SaveToFile`/`SaveTextToFile`）三处共用 `AppState.LastSaveDirectory`；只在文件写入成功后写回，取消/失败不更新；目录失效时分别回退 `MyPictures`/`MyDocuments`/`App.BaseDir`（`SaveDirectoryMemory`，配套单测）。OCR 结果窗没有保存文件入口，但其尺寸/位置由 `WindowPlacementStore` 记忆。
 
 - **DPI 前提：app.manifest 声明 PerMonitorV2**（为截图新增）。全进程坐标语义：`Screen`/`Cursor.Position`/抓屏矩形 = 物理像素，WPF `Left/Top/Width/Height` = DIP，换算因子 `VisualTreeHelper.GetDpi(window)`。现有窗口的「物理 ÷ 窗口 DPI」换算数学在 PMv2 下比原 system-aware 更精确，无需改动。
 - **单一遮罩窗口覆盖整个虚拟屏**：PMv2 窗口 DWM 不做位图缩放（缓冲区 1:1 映射物理像素），故 `SetWindowPos` 以物理像素铺满虚拟屏后，所有换算只有一条公式 `DIP = (物理 − 虚拟屏原点) / 窗口scale`，冻结帧在所有屏（含混合 DPI）上像素精确。**选区真相源是虚拟屏物理像素 `System.Drawing.Rectangle`**，渲染时才换算 DIP。**遮罩窗口严禁订阅 `DpiChanged` 并在处理器里改布局**：系统会派发一次虚假 DpiChanged（Old==New==当前缩放），处理器中调用布局修改（如 ApplyLayout 设置 Canvas/Image 尺寸）会让 WPF 对该全屏窗口做一次「DPI 倍数」的二次缩放——屏幕左上出现黑边、内容放大 1.25 倍（对照实验：空操作处理器或不订阅均正常）。窗口每次截图新建、定位后不移动，DPI 恒定，无需响应。
@@ -201,7 +207,7 @@ dotnet test --filter "FullyQualifiedName~CommandNameWithHotKeyConverter"  # 运�
 - **下载中退出程序的协作**：`UpdateWindow.OnClosing` 在下载态 `e.Cancel = true`（拦「用户误关窗口」），但同一条路径也会把 `Application.Shutdown()` 挡下来。而 `MainWindow.ExitApplication` 是**先 `Dispose`（移除托盘图标、注销热键与钩子）再 `Shutdown`**，Shutdown 一旦被取消，程序就停在「没有托盘图标、没有热键、也退不掉」的半死状态。故 `ExitApplication` 里：`UpdateInstaller.IsBusy` 时先弹确认框，用户坚持退出则调 `UpdateWindow.PrepareForApplicationShutdown()` 放行拦截。**给窗口加「拒绝关闭」逻辑时都要想一遍应用级退出这条路径。**
 - **zip 用内置 `System.IO.Compression.ZipFile`**：SharpCompress 只为 7z（OCR 引擎包）引入，更新包是 zip，勿混用。
 - **单实例机制已引入**（见「单实例、开机自启与安装实现要点」）：`--wait-for-pid` 只负责更新场景的新旧进程并存（新进程等旧进程退出），「用户重复双击起两个实例」改由 `SingleInstance` 命名 Mutex + 广播唤起处理，不再是不在此功能范围的既有问题。
-- **AppState 加字段**：`AppState` 走 `JsonSerializer`（内部 `State` 类），加字段只改 `State` 类 + getter/setter 即可，**区别于 `AppConfig.SaveConfig` 那套手写 JSON 拼接**（那里加字段必须同步改拼接代码）。本功能新增 `LastUpdateCheckUtc`/`SkippedUpdateVersion` 两字段。注意 `AppState` 以整文件覆写方式持久化、本身不做并发保护，故**更新检查在后台线程拿到结果后要经 `UpdateCoordinator.MarkCheckedOnUiThread` 切回 UI 线程再写**，避免与 UI 线程的其它 `SaveState` 撞车。
+- **AppState 加字段**：`AppState` 走 `JsonSerializer`（内部 `State` 类），加字段只改 `State` 类 + getter/setter 即可，**区别于 `AppConfig.SaveConfig` 那套手写 JSON 拼接**（那里加字段必须同步改拼接代码）。本功能新增 `LastUpdateCheckUtc`/`SkippedUpdateVersion` 两字段。注意 `AppState` 现在用同目录 `.tmp` + `File.Move(overwrite:true)` 原子写、仍不做并发保护，故**更新检查在后台线程拿到结果后要经 `UpdateCoordinator.MarkCheckedOnUiThread` 切回 UI 线程再写**，避免与 UI 线程的其它 `SaveState` 撞车。
 - **内置命令 `update`**：与 `config`/`logs` 同机制，四处——`AppCommands` 数组、`RefreshCommandList` 注入命令项、`ExecuteAppCommand` 分支（`_ = UpdateCoordinator.RunManualCheckAsync()`，网络操作 fire-and-forget），另加托盘菜单「检查更新」一处。新增内置命令照此四处改。
 - **release.yml 的两条硬约束**：① tag 名与手动输入是外部可控字符串，**必须经 `env:` 传进 pwsh 脚本**，不能用 `'${{ ... }}'` 直接插值——插值发生在脚本执行之前，带引号或换行的 tag 名会闭合字符串并执行任意 PowerShell；② 版本号正则严格三段 `^\d+\.\d+\.\d+$`，与客户端 `CompareVersion` 忽略第四段的口径一致——放行四段会让 `v1.2.3` 与 `v1.2.3.1` 被判为同一版本，用户永远收不到后者的更新提示。
 - **`scripts/dist/Start.ps1` 用 `$env:ProgramW6432` 而非 `$env:ProgramFiles`** 定位 .NET 运行时目录：32 位 PowerShell 宿主下后者指向 `Program Files (x86)`，而 x64 运行时装在 `Program Files`，会误判为未安装并重复下载安装。
@@ -225,6 +231,16 @@ dotnet test --filter "FullyQualifiedName~CommandNameWithHotKeyConverter"  # 运�
 - **安装目录选 `%LOCALAPPDATA%\Programs`**：按用户安装的约定位置（VS Code、Git 等默认也在此）、当前用户天然可写，自动更新原地自替换 exe（`UpdateInstaller` 有写权限预检）才能成功；`Program Files` 会因无写权限被更新流程直接拒绝。
 - **新增命令行参数只改 `StartupArgs` 一处**（既有约定仍然成立，本次新增两个开关 `--install-autostart`/`--uninstall-autostart` 就是照此办理；未知 `--` 参数仍被 `Parse` 忽略）。注意 `--uninstall-autostart` 目前在仓库内没有调用方，是刻意保留的对称开关（卸载/清理脚本注销计划任务的唯一入口），不是漏接线。
 - **`release.ps1` 回滚 csproj 必须写成 `git checkout HEAD -- <csproj>`**：不带 `HEAD` 的 `git checkout -- <path>` 是从**暂存区**恢复工作区。回滚停在 `VersionWritten` 阶段时 `git add` 可能已经执行过（add 成功、commit 失败，如未配 `user.email`／hook 拒绝／签名失败），此时暂存区里正是要回滚掉的新版本号——不带 `HEAD` 会把工作区也刷成新版本、暂存区还留着改动，却照常打印「回滚完成」。
+
+## 窗口几何与最近保存目录实现要点
+
+涉及文件：`WindowPlacement.cs`（`WindowPlacement` record + 纯几何 `WindowGeometry.Resolve`，配套 `WindowPlacementTests`）、`WindowPlacementStore.cs`（构造恢复/Loaded 钳制/OnClosing 保存）、`SaveDirectoryMemory.cs`（三个保存入口共享最近目录，配套 `SaveDirectoryMemoryTests`）、`AtomicFile.cs`（AppState 原子写，配套 `AtomicFileTests`）、`AppState.cs`（`LastSaveDirectory`/`WindowPlacements`）。
+
+- **窗口几何存 DIP**：`WindowPlacements` 是 `key → WindowPlacement` 字典（key 常量在 `WindowPlacementStore`），与 `PinStore.LeftDip/TopDip` 同口径；构造期只写 DIP 几何，`Loaded` 阶段用 `VisualTreeHelper.GetDpi` 把 `Screen.WorkingArea` 物理像素换算 DIP 后调 `WindowGeometry.Resolve` 钳制，避免 HWND 就绪前 DPI 不准。
+- **几何必须在 `OnClosing` 保存，不能放 `OnClosed`**：WPF 的 `Window.WmDestroy` 先销毁窗口源再触发 `OnClosed`，那时 `RestoreBounds` 返回 `Rect.Empty`，`WindowPlacementStore.Save` 会静默 return——最大化/最小化场景的几何根本存不下来。`OnClosing` 里 `e.Cancel` 为 true 的关闭（如 `UpdateWindow` 下载期拦截）不算真正关闭，不写。
+- **有记录才切 `WindowStartupLocation.Manual`**：否则 `CenterScreen` 会在 Show 时覆盖恢复值；无记录时不动启动位置，保留快捷键/更新窗的原居中行为与 OCR 窗的鼠标屏居中。最大化存 `RestoreBounds` + `IsMaximized`，最小化不持久化最大化状态。**恢复最大化的窗口在 `Loaded` 钳制时要用 `RestoreBounds` 参与几何修正**：`ClampToVisibleWorkArea` 先 `WindowState = Normal`、写回钳制后的还原矩形、再恢复 `Maximized`，否则显示器变化/拔屏后取消最大化会回到屏外。
+- **最近保存目录只有一个字段**：截图、贴图 PNG、贴图 TXT 共用 `LastSaveDirectory`；保存成功后才写回，取消/失败不更新；目录失效按保存类型回退（图片 → 图片库、文本 → 文档、再 → `App.BaseDir`）。`SaveDirectoryMemory.Remember` 内部 try/catch，记忆失败只记 WARN，不影响已保存文件。
+- **AppState 原子写不改变线程约定**：`AtomicFile.TryWriteAllText` 只防崩溃/断电留下半截 JSON（同目录 `.tmp` + `Flush(true)` + `File.Move(overwrite:true)`，失败清理 tmp、只记日志），仍无锁；所有 AppState 写入必须收敛在 UI 线程。`RecordCommandExecution` 这类高频、可容忍掉电丢最后一条的统计走 `SaveState(flushToDisk: false)`：仍保留原子 rename，但只刷操作系统缓存，避免每次执行命令都同步等磁盘。
 
 ## 日志
 

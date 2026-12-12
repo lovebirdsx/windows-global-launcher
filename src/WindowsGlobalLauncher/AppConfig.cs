@@ -155,13 +155,54 @@ namespace CommandLauncher
                 InitialDirectory = Path.GetDirectoryName(ConfigPath) ?? App.BaseDir,
             };
 
-            if (dialog.ShowDialog() == true)
+            if (dialog.ShowDialog() != true)
+                return;
+
+            // 先验证、后落盘：解析失败绝不写 ConfigPath.txt。
+            // 旧实现先写路径再加载，选中损坏 JSON 时下次启动会读到坏路径、配置整体回退默认。
+            string json;
+            try
+            {
+                json = File.ReadAllText(dialog.FileName);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("读取所选配置文件失败", ex);
+                MessageBox.Show($"读取所选配置文件失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            if (!TryParseConfig(json, out var config, out var parseError))
+            {
+                Logger.LogWarning($"所选文件不是有效的配置文件，已保留原配置路径: {parseError?.Message}");
+                MessageBox.Show("所选文件不是有效的配置文件（JSON 解析失败），已保留原配置路径。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            // ConfigPath 的 setter 有写 ConfigPath.txt 的副作用；写失败时中止，不应用新配置
+            try
             {
                 ConfigPath = dialog.FileName;
-                Instance.LoadConfig();
-                Instance.StartFileWatcher();
-                Logger.LogInfo($"配置文件已设置为: {ConfigPath}");
             }
+            catch (Exception ex)
+            {
+                Logger.LogError("保存配置文件路径失败", ex);
+                MessageBox.Show($"保存配置文件路径失败: {ex.Message}", "错误", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            // 订阅者异常只记日志，不能阻止后面的 watcher 启动
+            try
+            {
+                Instance.ApplyConfig(config, json);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("应用新配置失败", ex);
+            }
+
+            Instance.StartFileWatcher();
+            Logger.LogInfo($"配置文件已设置为: {ConfigPath}");
         }
 
         public Config Config => _config;
@@ -205,52 +246,19 @@ namespace CommandLauncher
                 if (File.Exists(ConfigPath))
                 {
                     var json = File.ReadAllText(ConfigPath);
-                    var config = JsonSerializer.Deserialize<Config>(json, LoadOptions) ?? throw new JsonException("反序列化配置文件失败");
-                    // 字段兜底：缺字段或显式写 null 都会走到这里，避免后续 NRE 与空热键
-                    config.Commands ??= [];
-                    if (string.IsNullOrWhiteSpace(config.HotKey))
+                    if (TryParseConfig(json, out var config, out var error))
                     {
-                        Logger.LogInfo($"配置中的命令面板热键为空，回退为默认热键 {DefaultHotKey}");
-                        config.HotKey = DefaultHotKey;
+                        ApplyConfig(config, json);
                     }
-                    // 向后兼容：旧配置文件没有 WindowActions 段时，补默认绑定，行为不回归
-                    if (config.WindowActions == null || config.WindowActions.Count == 0)
-                        config.WindowActions = DefaultWindowActions();
-                    // 向后兼容：旧配置缺少后续新增动作的绑定时补上默认热键（仅追加，不覆盖用户已有绑定）。
-                    // 各动作独立 if 判定（不能用 else-if 链，否则用户同时缺多个绑定时只会补第一个）
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "ShowClipboardHistory", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "ShowClipboardHistory", HotKey = "Ctrl+Alt+C" });
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "Screenshot", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "Screenshot", HotKey = "F4" });
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "PinClipboard", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "PinClipboard", HotKey = "F7" });
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "TogglePinVisibility", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "TogglePinVisibility", HotKey = "Shift+F7" });
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "PinBoxSelect", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "PinBoxSelect", HotKey = "Win+Q" });
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "ShowContextMenu", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "ShowContextMenu", HotKey = "Ctrl+Alt+Enter" });
-                    // 后续新增的「默认不绑定」动作：补齐条目（空热键），让配置文件保持自解释、设置窗口开箱可见
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "EyeCareNormal", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "EyeCareNormal", HotKey = "" });
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "EyeCareOffice", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "EyeCareOffice", HotKey = "" });
-                    if (!config.WindowActions.Any(a => string.Equals(a.Action, "OpenHotkeySettings", StringComparison.OrdinalIgnoreCase)))
-                        config.WindowActions.Add(new() { Action = "OpenHotkeySettings", HotKey = "" });
-                    // 按键映射方案：缺失则为空表（默认无映射，不预置方案）；显式写 null 的列表/子列表逐项兜底
-                    config.KeyMappingProfiles ??= [];
-                    config.KeyMappingProfiles.RemoveAll(p => p == null);
-                    foreach (var profile in config.KeyMappingProfiles)
+                    else
                     {
-                        profile.Processes ??= [];
-                        profile.Mappings ??= [];
+                        // 解析失败时刻意不覆写用户文件：旧行为是直接 CreateDefaultConfig 覆盖，
+                        // 一旦文件里有一个笔误（或写入方拼出非法 JSON），用户的全部配置就被清空。
+                        // 现在只在内存里退回默认值继续运行，文件原样保留供用户修复。
+                        Logger.LogError("加载配置文件失败，已保留原文件，本次以内存中的默认值运行（请检查配置文件格式）", error!);
+                        if (_config.WindowActions.Count == 0)
+                            _config.WindowActions = DefaultWindowActions();
                     }
-                    _config = config;
-                    _lastLoadedRaw = json;
-                    Logger.LogInfo($"成功加载配置文件，包含 {config.Commands.Count} 个命令");
-
-                    // 触发配置更新事件
-                    ConfigUpdated?.Invoke();
                 }
                 else
                 {
@@ -260,13 +268,79 @@ namespace CommandLauncher
             }
             catch (Exception ex)
             {
-                // 解析/读取失败时刻意不覆写用户文件：旧行为是直接 CreateDefaultConfig 覆盖，
-                // 一旦文件里有一个笔误（或写入方拼出非法 JSON），用户的全部配置就被清空。
-                // 现在只在内存里退回默认值继续运行，文件原样保留供用户修复。
+                // 读取失败（IO/权限）同样不覆写用户文件，只在内存里退回默认值继续运行
                 Logger.LogError("加载配置文件失败，已保留原文件，本次以内存中的默认值运行（请检查配置文件格式）", ex);
                 if (_config.WindowActions.Count == 0)
                     _config.WindowActions = DefaultWindowActions();
             }
+        }
+
+        /// <summary>
+        /// 反序列化配置 JSON 并补齐字段兜底。纯静态、不含日志、不碰实例状态：
+        /// 供 LoadConfig 与「先验证、后落盘」的 SetConfigFile 共用，也便于单测。
+        /// 解析失败不抛异常，返回 false 并给出原因；成功时 config 为已补全的对象。
+        /// </summary>
+        internal static bool TryParseConfig(string json, out Config config, out Exception? error)
+        {
+            try
+            {
+                config = JsonSerializer.Deserialize<Config>(json, LoadOptions) ?? throw new JsonException("反序列化配置文件失败");
+                // 字段兜底：缺字段或显式写 null 都会走到这里，避免后续 NRE 与空热键
+                config.Commands ??= [];
+                if (string.IsNullOrWhiteSpace(config.HotKey))
+                    config.HotKey = DefaultHotKey;
+                // 向后兼容：旧配置文件没有 WindowActions 段时，补默认绑定，行为不回归
+                if (config.WindowActions == null || config.WindowActions.Count == 0)
+                    config.WindowActions = DefaultWindowActions();
+                // 向后兼容：旧配置缺少后续新增动作的绑定时补上默认热键（仅追加，不覆盖用户已有绑定）。
+                // 各动作独立 if 判定（不能用 else-if 链，否则用户同时缺多个绑定时只会补第一个）
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "ShowClipboardHistory", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "ShowClipboardHistory", HotKey = "Ctrl+Alt+C" });
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "Screenshot", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "Screenshot", HotKey = "F4" });
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "PinClipboard", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "PinClipboard", HotKey = "F7" });
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "TogglePinVisibility", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "TogglePinVisibility", HotKey = "Shift+F7" });
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "PinBoxSelect", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "PinBoxSelect", HotKey = "Win+Q" });
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "ShowContextMenu", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "ShowContextMenu", HotKey = "Ctrl+Alt+Enter" });
+                // 后续新增的「默认不绑定」动作：补齐条目（空热键），让配置文件保持自解释、设置窗口开箱可见
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "EyeCareNormal", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "EyeCareNormal", HotKey = "" });
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "EyeCareOffice", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "EyeCareOffice", HotKey = "" });
+                if (!config.WindowActions.Any(a => string.Equals(a.Action, "OpenHotkeySettings", StringComparison.OrdinalIgnoreCase)))
+                    config.WindowActions.Add(new() { Action = "OpenHotkeySettings", HotKey = "" });
+                // 按键映射方案：缺失则为空表（默认无映射，不预置方案）；显式写 null 的列表/子列表逐项兜底
+                config.KeyMappingProfiles ??= [];
+                config.KeyMappingProfiles.RemoveAll(p => p == null);
+                foreach (var profile in config.KeyMappingProfiles)
+                {
+                    profile.Processes ??= [];
+                    profile.Mappings ??= [];
+                }
+                error = null;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                config = new Config();
+                error = ex;
+                return false;
+            }
+        }
+
+        /// <summary>把已校验的配置应用为当前配置（加载成功与 SetConfigFile 共用）。</summary>
+        private void ApplyConfig(Config config, string rawJson)
+        {
+            _config = config;
+            _lastLoadedRaw = rawJson;
+            Logger.LogInfo($"成功加载配置文件，包含 {config.Commands.Count} 个命令");
+
+            // 触发配置更新事件
+            ConfigUpdated?.Invoke();
         }
 
         private void CreateDefaultConfig()

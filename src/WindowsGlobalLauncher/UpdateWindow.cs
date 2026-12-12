@@ -65,6 +65,10 @@ namespace CommandLauncher
         {
             _info = info;
             InitializeComponent();
+
+            // 有保存记录时恢复上次尺寸/位置（无记录保持 InitializeComponent 里的 CenterScreen）
+            WindowPlacementStore.TryRestoreInitial(this, WindowPlacementStore.UpdateKey);
+
             EnterPrompt();
             Loaded += OnLoaded;
         }
@@ -387,6 +391,9 @@ namespace CommandLauncher
                 _openLogged = true;
                 Logger.LogInfo($"更新窗口打开：{_info.TagName}");
             }
+
+            // 用真实 DPI 修正构造期的位置估计，确保窗口至少完整可见
+            WindowPlacementStore.ClampToVisibleWorkArea(this);
             ActivateWindow();
         }
 
@@ -565,6 +572,11 @@ namespace CommandLauncher
             if (_state == UiState.Downloading && !_allowClose)
                 e.Cancel = true;
             base.OnClosing(e);
+
+            // 几何必须在窗口销毁前保存：OnClosed 时 RestoreBounds 已不可用；
+            // 下载期被取消的关闭不算真正关闭，不写几何
+            if (!e.Cancel)
+                WindowPlacementStore.Save(this, WindowPlacementStore.UpdateKey);
         }
 
         protected override void OnClosed(EventArgs e)

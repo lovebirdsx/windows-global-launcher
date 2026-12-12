@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 
 namespace CommandLauncher
@@ -32,7 +33,18 @@ namespace CommandLauncher
             public string SkippedUpdateVersion { get; set; } = "";
             // 输入法状态提示开关（旧 JSON 缺该字段时保留默认 true）
             public bool ImeIndicatorEnabled { get; set; } = true;
+            // 最近一次成功保存文件的目录（截图/贴图 PNG/TXT 共用），空串表示尚无记忆
+            public string LastSaveDirectory { get; set; } = "";
+            // 各窗口上次的尺寸/位置（key 见 WindowPlacementStore 的常量）
+            public Dictionary<string, WindowPlacement> WindowPlacements { get; set; } = [];
         }
+
+        /// <summary>状态文件序列化选项：缩进 + 中文不转义（与旧文件格式保持一致）。</summary>
+        private static readonly JsonSerializerOptions StateJsonOptions = new()
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        };
 
         static string AppStateFilePath
         {
@@ -54,39 +66,128 @@ namespace CommandLauncher
 
         private State _state = new();
 
-        AppState()
+        private readonly string _stateFilePath;
+
+        private AppState() : this(AppStateFilePath)
         {
+        }
+
+        /// <summary>测试注入用：直接指定状态文件路径，不碰真实数据目录。</summary>
+        internal AppState(string stateFilePath)
+        {
+            _stateFilePath = stateFilePath;
             LoadState();
         }
 
         void LoadState()
         {
-            if (File.Exists(AppStateFilePath))
+            // 原子写在 rename 之前中断会留下 .tmp；它从未被提交，删除是安全的
+            DeleteLeftoverTempFile();
+
+            if (!File.Exists(_stateFilePath))
             {
-                try
+                return;
+            }
+
+            try
+            {
+                var json = File.ReadAllText(_stateFilePath);
+                _state = JsonSerializer.Deserialize<State>(json) ?? new State();
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError("读取应用状态失败", ex);
+                // 保持 _state 为默认值
+                _state = new State();
+                return;
+            }
+
+            // 旧版或被外部编辑的文件可能显式写入 null：读后兜底，避免后续访问空引用
+            _state.CommandExecuteInfos ??= [];
+            _state.WindowPlacements ??= [];
+            _state.LastSaveDirectory ??= "";
+        }
+
+        void DeleteLeftoverTempFile()
+        {
+            var tempPath = _stateFilePath + ".tmp";
+            try
+            {
+                if (File.Exists(tempPath))
                 {
-                    var json = File.ReadAllText(AppStateFilePath);
-                    _state = JsonSerializer.Deserialize<State>(json) ?? new State();
+                    File.Delete(tempPath);
+                    Logger.LogInfo("已清理应用状态残留临时文件");
                 }
-                catch (Exception ex)
-                {
-                    Logger.LogError("读取应用状态失败", ex);
-                    // 保持 _state 为默认值
-                }
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning($"清理应用状态残留临时文件失败: {ex.Message}");
             }
         }
 
-        void SaveState()
+        void SaveState(bool flushToDisk = true)
         {
-            JsonSerializerOptions jsonSerializerOptions = new()
+            try
             {
-                WriteIndented = true,
-                Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-            };
+                var json = JsonSerializer.Serialize(_state, StateJsonOptions);
+                if (!AtomicFile.TryWriteAllText(_stateFilePath, json, flushToDisk, out var error))
+                {
+                    Logger.LogError("保存应用状态失败", error ?? new IOException("原子写入失败"));
+                }
+            }
+            catch (Exception ex)
+            {
+                // 序列化等异常同样不能拖垮调用方主流程（截图保存、窗口关闭等）
+                Logger.LogError("保存应用状态失败", ex);
+            }
+        }
 
-            var options = jsonSerializerOptions;
-            var json = JsonSerializer.Serialize(_state, options);
-            File.WriteAllText(AppStateFilePath, json);
+        /// <summary>最近一次成功保存文件的目录，空串表示尚无记忆。</summary>
+        public string GetLastSaveDirectory()
+        {
+            return _state.LastSaveDirectory ?? "";
+        }
+
+        /// <summary>记录最近一次成功保存文件的目录；值未变化时不重复写盘。</summary>
+        public void SetLastSaveDirectory(string directory)
+        {
+            var value = directory ?? "";
+            // Windows 路径大小写不敏感，大小写差异不算变化
+            if (string.Equals(_state.LastSaveDirectory, value, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            _state.LastSaveDirectory = value;
+            SaveState();
+        }
+
+        /// <summary>取指定窗口上次保存的尺寸/位置，无记录返回 null。</summary>
+        public WindowPlacement? GetWindowPlacement(string key)
+        {
+            if (string.IsNullOrEmpty(key))
+            {
+                return null;
+            }
+
+            return _state.WindowPlacements.TryGetValue(key, out var placement) ? placement : null;
+        }
+
+        /// <summary>记录指定窗口的尺寸/位置；record 值相等时跳过写盘。</summary>
+        public void SetWindowPlacement(string key, WindowPlacement placement)
+        {
+            if (string.IsNullOrEmpty(key) || placement is null)
+            {
+                return;
+            }
+
+            if (_state.WindowPlacements.TryGetValue(key, out var existing) && existing == placement)
+            {
+                return;
+            }
+
+            _state.WindowPlacements[key] = placement;
+            SaveState();
         }
 
         public DateTime GetCommandLastExecutedTime(string name)
@@ -191,7 +292,9 @@ namespace CommandLauncher
             {
                 _state.CommandExecuteInfos.Add(new CommandExecuteInfo { Name = name, LastExecuted = DateTime.Now, ExecuteCount = 1 });
             }
-            SaveState();
+            // 命令执行统计是高频路径（每次执行命令都写），只刷 OS 缓存、不强制落盘：
+            // 原子 rename 仍保证文件不半截，掉电最多丢最后一条统计。
+            SaveState(flushToDisk: false);
         }
     }
 }

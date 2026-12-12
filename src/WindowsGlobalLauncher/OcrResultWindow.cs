@@ -1,4 +1,5 @@
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -39,10 +40,16 @@ namespace CommandLauncher
         private bool _statusSubscribed;        // 是否已订阅下载进度事件（防重复订阅）
         private readonly DispatcherTimer _copiedTimer;
         private bool _openLogged; // 窗口打开日志只记一条（Loaded 在每次 Show 时都会触发）
+        /// <summary>构造期是否恢复了上次几何：是则不再按鼠标屏居中，改走工作区钳制。</summary>
+        private readonly bool _placementRestored;
 
         public OcrResultWindow()
         {
             InitializeComponent();
+
+            // 有保存记录时恢复上次尺寸/位置（无记录保持鼠标所在屏居中的原有行为）
+            _placementRestored = WindowPlacementStore.TryRestoreInitial(
+                this, WindowPlacementStore.OcrResultKey);
 
             _copiedTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(CopiedResetMs) };
             _copiedTimer.Tick += (s, e) =>
@@ -254,7 +261,16 @@ namespace CommandLauncher
                 _openLogged = true;
                 Logger.LogInfo("OCR 识别结果窗口打开");
             }
-            CenterWindowOnCurrentScreen();
+
+            if (_placementRestored)
+            {
+                // 恢复的位置可能因显示器变化而不可见，按真实 DPI 钳制到工作区
+                WindowPlacementStore.ClampToVisibleWorkArea(this);
+            }
+            else
+            {
+                CenterWindowOnCurrentScreen();
+            }
         }
 
         /// <summary>统一设置文本框内容 / 只读态 / 前景色，并复位光标到开头。</summary>
@@ -512,6 +528,15 @@ namespace CommandLauncher
             {
                 Logger.LogError("应用 OCR 结果窗口滚动条样式失败", ex);
             }
+        }
+
+        protected override void OnClosing(CancelEventArgs e)
+        {
+            base.OnClosing(e);
+
+            // 几何必须在窗口销毁前保存：OnClosed 时 RestoreBounds 已不可用
+            if (!e.Cancel)
+                WindowPlacementStore.Save(this, WindowPlacementStore.OcrResultKey);
         }
 
         protected override void OnClosed(EventArgs e)

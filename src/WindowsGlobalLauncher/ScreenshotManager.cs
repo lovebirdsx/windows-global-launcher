@@ -339,8 +339,10 @@ namespace CommandLauncher
             {
                 Title = "保存截图",
                 Filter = "PNG 图片 (*.png)|*.png",
+                DefaultExt = ".png",
                 FileName = $"Snip_{DateTime.Now:yyyyMMdd_HHmmss}.png",
-                InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyPictures),
+                InitialDirectory = SaveDirectoryMemory.ResolveInitialDirectory(Environment.SpecialFolder.MyPictures),
+                RestoreDirectory = true,
             };
             if (dialog.ShowDialog() != true)
             {
@@ -355,6 +357,9 @@ namespace CommandLauncher
                 encoder.Save(stream);
             }
             Logger.LogInfo($"截图已保存: {dialog.FileName}");
+
+            // 保存成功后记住目录（记忆失败只记 WARN，不影响已保存的文件）
+            SaveDirectoryMemory.Remember(dialog.FileName);
         }
 
         /// <summary>
