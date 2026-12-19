@@ -6,7 +6,7 @@ namespace CommandLauncher
 {
     /// <summary>
     /// 把子进程挂入带 KILL_ON_JOB_CLOSE 的 Windows Job 对象，保证本进程（launcher）以任何方式退出
-    /// （含 scripts/publish.ps1 的 Stop-Process -Force 强杀、崩溃、任务管理器结束）时，内核自动终止挂入的子进程。
+    /// （含 scripts/dev-run.ps1 的 Stop-Process -Force 强杀、崩溃、任务管理器结束）时，内核自动终止挂入的子进程。
     ///
     /// 背景：RapidOCR-json.exe 以常驻子进程方式运行，只有 App.OnExit 优雅退出才会 Shutdown() 杀掉它；
     /// 主程序被强杀 / 崩溃时子进程成为孤儿并累积。挂入 Job 后由内核兜底清理，不依赖任何托管清理代码。

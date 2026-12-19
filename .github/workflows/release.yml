@@ -69,7 +69,7 @@ jobs:
       - name: 运行单元测试
         run: dotnet test WindowsGlobalLauncher.sln -c Release
 
-      # 4. 发布单文件 exe（与 scripts/publish.ps1 的发布命令一致，
+      # 4. 发布单文件 exe（与 scripts/dev-run.ps1 的发布命令一致，
       #    并额外用 -p:Version 覆盖 csproj 中的版本号）
       - name: 发布
         env:

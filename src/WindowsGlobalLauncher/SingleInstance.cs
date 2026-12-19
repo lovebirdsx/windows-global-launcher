@@ -65,7 +65,7 @@ namespace CommandLauncher
                 }
                 catch (AbandonedMutexException)
                 {
-                    // 经典坑：上一个进程被强杀（scripts/publish.ps1 每次发布都 Stop-Process -Force）时
+                    // 经典坑：上一个进程被强杀（scripts/dev-run.ps1 每次发布都 Stop-Process -Force）时
                     // 互斥量会处于 abandoned 状态，WaitOne 抛出 AbandonedMutexException，
                     // 但此时所有权实际上已转移给我们，应视为获取成功，而不是失败。
                     _hasOwnership = true;

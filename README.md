@@ -251,7 +251,7 @@ Get-FileHash WindowsGlobalLauncher-vX.Y.Z-win-x64.zip -Algorithm SHA256
 ```bash
 dotnet build        # 编译
 dotnet test         # 运行单元测试
-.\scripts\publish.ps1   # 发布并启动(PowerShell)
+.\scripts\dev-run.ps1    # 本地构建并启动(PowerShell)
 ```
 
 发布可用一键脚本 `scripts/release.ps1`（改 csproj 版本号 → 跑单元测试 → commit → 打 tag → push 触发 CI，中途失败自动回滚本地改动）：
