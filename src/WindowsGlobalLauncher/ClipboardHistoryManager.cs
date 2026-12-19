@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media.Imaging;
@@ -353,19 +354,57 @@ namespace CommandLauncher
             return true;
         }
 
-        /// <summary>把条目内容写回系统剪贴板（供粘贴前调用）。</summary>
+        // 剪贴板可能被其它程序短暂占用，写入失败时重试几次
+        private const int ClipboardWriteRetryCount = 3;
+        private const int ClipboardWriteRetryDelayMs = 50;
+
+        /// <summary>
+        /// 把条目内容写回系统剪贴板（供粘贴前调用）。
+        /// 刻意走 <c>SetDataObject(data, copy: false)</c> 的延迟渲染，而不用 Clipboard.SetText/SetImage
+        /// （它们固定 copy:true 并立刻 Flush）：OleSetClipboard 触发剪贴板更新通知后，剪贴板监听程序
+        /// （实测搜狗 CrossDeviceClipboardMonitorWindow）会抢先 OpenClipboard 读取内容，与同步 Flush 的
+        /// OpenClipboard 互锁约 1 秒并抛 CLIPBRD_E_CANT_OPEN；重试同步 Flush 仍会再次触发同样的互锁，
+        /// 且阻塞 UI 线程期间延迟渲染请求无法响应。copy:false 只登记延迟数据立即返回，数据由本进程
+        /// UI 线程消息泵响应；launcher 常驻后台，生命周期覆盖目标窗口粘贴。
+        /// </summary>
         public void SetToClipboard(ClipboardEntry entry)
         {
+            var data = new DataObject();
             if (entry.IsImage)
             {
                 var bmp = LoadBitmap(entry, decodePixelWidth: 0);
                 if (bmp == null)
                     throw new FileNotFoundException("图片文件已不存在", ImagePath(entry.Id));
-                Clipboard.SetImage(bmp);
+                data.SetImage(bmp);
             }
             else
             {
-                Clipboard.SetText(entry.Text);
+                data.SetText(entry.Text);
+            }
+            WriteClipboardWithRetry(() => Clipboard.SetDataObject(data, false));
+        }
+
+        /// <summary>
+        /// 带重试地写剪贴板：被占用（ExternalException）时间隔重试，仍失败则向上抛。
+        /// 参数可注入供单测验证，生产调用使用默认值（与仓库其它剪贴板写入一致：3 次 / 50ms）。
+        /// </summary>
+        internal static void WriteClipboardWithRetry(
+            Action write,
+            int retryCount = ClipboardWriteRetryCount,
+            int retryDelayMs = ClipboardWriteRetryDelayMs)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    write();
+                    return;
+                }
+                catch (ExternalException ex) when (attempt < retryCount)
+                {
+                    Logger.LogWarning($"写入剪贴板被占用，{retryDelayMs}ms 后重试（第 {attempt + 1}/{retryCount} 次）: {ex.Message}");
+                    Thread.Sleep(retryDelayMs);
+                }
             }
         }
 
