@@ -1,7 +1,5 @@
 using System;
 using System.ComponentModel;
-using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -335,7 +333,8 @@ namespace CommandLauncher
         {
             try
             {
-                CopyToClipboardWithRetry(_textBox.Text);
+                // 经 ClipboardWriter 延迟渲染写入（绕过搜狗等剪贴板监听程序与同步 Flush 的互锁，见该类注释）
+                ClipboardWriter.SetText(_textBox.Text);
                 // 成功后按钮短暂显示「已复制」，随后恢复
                 _copyButton.Content = "已复制";
                 _copiedTimer.Stop();
@@ -344,26 +343,6 @@ namespace CommandLauncher
             catch (Exception ex)
             {
                 Logger.LogError("复制 OCR 识别结果失败", ex);
-            }
-        }
-
-        /// <summary>
-        /// 复制文本回剪贴板：剪贴板被其它进程占用会抛 ExternalException，
-        /// 按仓库惯例重试 3 次、每次间隔 50ms，仍失败则向上抛由调用方记 ERROR 日志。
-        /// </summary>
-        private static void CopyToClipboardWithRetry(string text)
-        {
-            for (int attempt = 0; ; attempt++)
-            {
-                try
-                {
-                    Clipboard.SetText(text);
-                    return;
-                }
-                catch (ExternalException) when (attempt < 2)
-                {
-                    Thread.Sleep(50);
-                }
             }
         }
 

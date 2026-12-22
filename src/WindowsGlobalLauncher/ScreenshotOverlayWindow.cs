@@ -641,7 +641,8 @@ namespace CommandLauncher
                 : ScreenshotGeometry.FormatHex(_magColor.R, _magColor.G, _magColor.B);
             try
             {
-                Clipboard.SetText(text);
+                // 经 ClipboardWriter 延迟渲染写入（绕过剪贴板监听程序与同步 Flush 的互锁）
+                ClipboardWriter.SetText(text);
                 _copiedHintUntil = DateTime.Now.AddMilliseconds(800);
                 _magLine2.Text = $"已复制 {text}";
                 Logger.LogInfo($"已复制取色值: {text}");

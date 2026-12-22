@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
@@ -1701,24 +1700,20 @@ namespace CommandLauncher
             Logger.LogInfo($"文本贴图分类已设为：{name}");
         }
 
-        // 复制图像回剪贴板：剪贴板被占用会抛 ExternalException，重试 3 次、每次间隔 50ms。
+        // 复制图像回剪贴板：经 ClipboardWriter 延迟渲染写入（内部被占用重试 3 次）。
         // 返回是否成功；右键菜单经 lambda 包装调用、返回值被丢弃（方法组不允许丢弃返回值）
         private bool CopyImageToClipboard()
         {
-            for (int attempt = 0; attempt < 3; attempt++)
+            try
             {
-                try
-                {
-                    Clipboard.SetImage(_source!);
-                    return true;
-                }
-                catch (ExternalException)
-                {
-                    Thread.Sleep(50);
-                }
+                ClipboardWriter.SetImage(_source!);
+                return true;
             }
-            Logger.LogWarning("贴图复制到剪贴板失败（重试 3 次仍被占用）");
-            return false;
+            catch (ExternalException)
+            {
+                Logger.LogWarning("贴图复制到剪贴板失败（重试 3 次仍被占用）");
+                return false;
+            }
         }
 
         // 复制文本回剪贴板：框选选中多个文本便签时，改为复制所有选中便签的文本（按屏幕位置排序、
@@ -1753,24 +1748,20 @@ namespace CommandLauncher
             Logger.LogInfo($"已复制 {texts.Count} 个文本便签的文本到剪贴板");
         }
 
-        // 写文本到剪贴板：ExternalException 重试 3 次、每次间隔 50ms（同 CopyImageToClipboard 口径）。
+        // 写文本到剪贴板：经 ClipboardWriter 延迟渲染写入（内部被占用重试 3 次）。
         // 返回是否成功（调用方忽略返回值即维持原语义）
         private static bool SetTextWithRetry(string text, string failMessage)
         {
-            for (int attempt = 0; attempt < 3; attempt++)
+            try
             {
-                try
-                {
-                    Clipboard.SetText(text);
-                    return true;
-                }
-                catch (ExternalException)
-                {
-                    Thread.Sleep(50);
-                }
+                ClipboardWriter.SetText(text);
+                return true;
             }
-            Logger.LogWarning(failMessage);
-            return false;
+            catch (ExternalException)
+            {
+                Logger.LogWarning(failMessage);
+                return false;
+            }
         }
 
         private void SaveToFile()

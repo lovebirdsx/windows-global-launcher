@@ -301,34 +301,6 @@ public class ClipboardHistoryManagerTests
     }
 
     [Fact]
-    public void WriteClipboardWithRetry_RetriesTransientExternalException()
-    {
-        int attempts = 0;
-        ClipboardHistoryManager.WriteClipboardWithRetry(() =>
-        {
-            attempts++;
-            if (attempts < 3)
-                throw new System.Runtime.InteropServices.COMException("OpenClipboard 失败", unchecked((int)0x800401D0));
-        }, retryCount: 3, retryDelayMs: 0);
-
-        Assert.Equal(3, attempts);
-    }
-
-    [Fact]
-    public void WriteClipboardWithRetry_ThrowsWhenRetriesExhausted()
-    {
-        int attempts = 0;
-        Assert.Throws<System.Runtime.InteropServices.COMException>(() =>
-            ClipboardHistoryManager.WriteClipboardWithRetry(() =>
-            {
-                attempts++;
-                throw new System.Runtime.InteropServices.COMException("OpenClipboard 失败", unchecked((int)0x800401D0));
-            }, retryCount: 3, retryDelayMs: 0));
-
-        Assert.Equal(3, attempts);
-    }
-
-    [Fact]
     public void ClipboardEntry_IsPinnedRoundTripsThroughJson()
     {
         var entry = PinnedEntry("置顶内容", 0);

@@ -200,11 +200,19 @@ namespace CommandLauncher
 
                     case SnipAction.CopyToClipboard:
                         var image = result.Image;
-                        if (image != null
-                            && RunWithClipboardRetry(() => Clipboard.SetImage(image), "截图写入剪贴板"))
+                        if (image != null)
                         {
-                            // 写剪贴板会被剪贴板历史（ClipboardHistoryManager）自动捕获，无需额外登记
-                            Logger.LogInfo($"截图已复制到剪贴板：{image.PixelWidth}x{image.PixelHeight}");
+                            try
+                            {
+                                // 经 ClipboardWriter 延迟渲染写入（绕过剪贴板监听程序与同步 Flush 的互锁）
+                                ClipboardWriter.SetImage(image);
+                                // 写剪贴板会被剪贴板历史（ClipboardHistoryManager）自动捕获，无需额外登记
+                                Logger.LogInfo($"截图已复制到剪贴板：{image.PixelWidth}x{image.PixelHeight}");
+                            }
+                            catch (ExternalException ex)
+                            {
+                                Logger.LogError($"截图写入剪贴板失败（重试 {ClipboardWriter.RetryCount} 次后放弃）", ex);
+                            }
                         }
                         break;
 
